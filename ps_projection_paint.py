@@ -982,8 +982,8 @@ def _build_capture_camera(context, ob, res, margin=1.0):
     Old behaviour framed the object's whole bounding box, so zooming into the
     cheeks still captured the full figure (feet and all). Now the capture camera
     is built from region_3d.view_matrix (rotation and position) and
-    region_3d.persp_matrix (zoom), and the render resolution follows the
-    viewport's aspect, so the PNG shows exactly what the viewport shows.
+    region_3d.perspective_matrix / persp_matrix (zoom), and the render resolution
+    follows the viewport's aspect, so the PNG shows exactly what the viewport shows.
 
     Returns (cam, PV, real_view, (rx, ry)).
     """
@@ -1007,7 +1007,7 @@ def _build_capture_camera(context, ob, res, margin=1.0):
                 sc.collection.objects.link(cam)
             except RuntimeError:
                 pass
-        cam_data.sensor_fit = 'VERT'
+        cam_data.sensor_fit = 'VERTICAL'
         cam_data.shift_x = 0.0
         cam_data.shift_y = 0.0
         cam_data.ortho_scale = max(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z) * 1.05
@@ -1026,8 +1026,15 @@ def _build_capture_camera(context, ob, res, margin=1.0):
 
     # Live viewport: replicate it exactly.
     view_mat = r3d.view_matrix.copy()
-    persp = r3d.persp_matrix.copy()
-    yfac = max(abs(persp[1][1]), 1e-9)
+    # persp_matrix was renamed perspective_matrix in Blender 4.1; support both.
+    _pmat = getattr(r3d, "perspective_matrix", None) or getattr(r3d, "persp_matrix", None)
+    persp = _pmat.copy()
+    # Vertical screen scale of the projection = LENGTH of matrix row 1.
+    # persp[1][1] alone is only valid for world-axis-aligned views; on a rotated
+    # viewport that single component collapses and ortho_scale balloons, so the
+    # captured PNG ends up showing the whole model tiny. Row length is rotation-free.
+    r1 = persp[1]
+    yfac = max((r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]) ** 0.5, 1e-9)
 
     cam_data = bpy.data.cameras.get(PSP_CAM) or bpy.data.cameras.new(PSP_CAM)
     cam = bpy.data.objects.get(PSP_CAM)
@@ -1043,7 +1050,7 @@ def _build_capture_camera(context, ob, res, margin=1.0):
     # The camera becomes the viewport's own camera matrix (looks down -Z).
     cam.matrix_world = view_mat.inverted()
     cam_data.type = 'ORTHO'
-    cam_data.sensor_fit = 'VERT'
+    cam_data.sensor_fit = 'VERTICAL'
     cam_data.shift_x = 0.0
     cam_data.shift_y = 0.0
     if r3d.view_perspective in ('PERSP', 'CAMERA'):
