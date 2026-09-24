@@ -48,6 +48,10 @@ the **Options** panel (no need to re-apply).
   forced to Rendered shading, so viewport, capture PNG and Apply share one lighting.
 - **Multi-side painting** — every capture gets its own tag, projector empty, decal
   image and depth image; decals stack via nested MixShader surface mixes.
+- **Per-side immutable files** — on Apply each side is copied to its own
+  `paint_<tag>.png` / `depth_<tag>.exr` in the `psp_decals` folder, so a later
+  capture can never overwrite or swap an already-applied side's paint — even after
+  saving/reopening the blend file.
 - **Flatten rescue** — if you flattened the PNG (no alpha), the addon can recover the
   painted area by comparing against the capture.
 - **Occlusion control** — stop paint bleeding onto the far side of the model or onto

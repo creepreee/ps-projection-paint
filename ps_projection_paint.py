@@ -102,6 +102,35 @@ def _decal_image_name(tag):
     return "PSP_Decal_" + _sanitize(tag)
 
 
+def _decal_tag_suffix(im_name):
+    """The sanitized tag carried in a per-capture datablock/image name.
+
+    Image names are built as 'PSP_Decal_' + _sanitize(tag); the suffix is
+    everything after that prefix and matches the per-tag file names the addon
+    writes into the capture folder."""
+    for pre in ("PSP_Decal_", "PSP_Depth_"):
+        if im_name.startswith(pre):
+            return im_name[len(pre):]
+    return None
+
+
+def _immutable_paint(path, capdir, tag):
+    """Copy the painted PNG into a per-tag file the decal can own forever.
+
+    capture_paint.png is overwritten by every new Capture, so an applied decal
+    must NEVER load straight from it: if Blender later reloaded that image from
+    disk (reopening the .blend, the Image 'Reload' button) it would pick up
+    whatever side currently sits in the shared file - one side's paint leaking
+    onto another. Each tag therefore gets a private copy used on Apply.
+    """
+    fpath = os.path.join(capdir, "paint_%s.png" % _sanitize(tag))
+    try:
+        shutil.copy2(path, fpath)
+        return fpath
+    except Exception:
+        return path
+
+
 def _depth_image_name(tag):
     return "PSP_Depth_" + _sanitize(tag)
 
@@ -1135,10 +1164,21 @@ def _cleanup_orphans():
     for im in list(bpy.data.images):
         if (im.name.startswith("PSP_Decal_") or im.name.startswith("PSP_Depth_")) \
                 and im not in used_imgs:
+            suf = _decal_tag_suffix(im.name)
             try:
                 bpy.data.images.remove(im)
             except Exception:
                 pass
+            # Drop the per-tag file copy alongside the orphaned datablock.
+            if suf:
+                capdir = _capture_dir()
+                for pre, ext in (("paint_", ".png"), ("depth_", ".exr")):
+                    fp = os.path.join(capdir, pre + suf + ext)
+                    try:
+                        if os.path.exists(fp):
+                            os.remove(fp)
+                    except Exception:
+                        pass
 
 
 def _even_world():
@@ -1602,6 +1642,11 @@ class PSP_OT_decal_apply(bpy.types.Operator):
         tag = sc.psp_tag or _make_tag(path)
         emp = _projector_empty(context, PV, name=_projector_name(tag))
 
+        # This decal owns its OWN copy of the painted PNG. capture_paint.png is
+        # overwritten by the next Capture, so pointing a decal at the shared
+        # file would let a disk reload swap one side's paint for another's.
+        path = _immutable_paint(path, _capture_dir(), tag)
+
         iname = _decal_image_name(tag)
         img = bpy.data.images.get(iname)
         if img is not None and bpy.path.abspath(img.filepath) != path:
@@ -1628,6 +1673,14 @@ class PSP_OT_decal_apply(bpy.types.Operator):
         dimg = None
         dpath = bpy.path.abspath(sc.psp_depth) if sc.psp_depth else ""
         if dpath and os.path.exists(dpath):
+            # Same ownership rule as the paint: keep a per-tag copy so a later
+            # capture cannot overwrite the depth map this side was applied with.
+            dfpath = os.path.join(_capture_dir(), "depth_%s.exr" % _sanitize(tag))
+            try:
+                shutil.copy2(dpath, dfpath)
+                dpath = dfpath
+            except Exception:
+                pass
             dname = _depth_image_name(tag)
             dimg = bpy.data.images.get(dname)
             if dimg is not None and bpy.path.abspath(dimg.filepath) != dpath:
