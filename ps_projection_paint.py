@@ -108,7 +108,7 @@ def _decal_tag_suffix(im_name):
     Image names are built as 'PSP_Decal_' + _sanitize(tag); the suffix is
     everything after that prefix and matches the per-tag file names the addon
     writes into the capture folder."""
-    for pre in ("PSP_Decal_", "PSP_Depth_"):
+    for pre in ("PSP_Decal_", "PSP_Depth_", "PSP_Sil_"):
         if im_name.startswith(pre):
             return im_name[len(pre):]
     return None
@@ -1161,18 +1161,31 @@ def _cleanup_orphans():
                 bpy.data.objects.remove(ob, do_unlink=True)
             except Exception:
                 pass
+    # A suffix must outlive its datablock only if every decal carrying it is
+    # gone. Deleting paint_/depth_/sil_ for a suffix because ONE image of that
+    # suffix was orphaned also tore out still-referenced files (the decal kept
+    # its image datablock but pointed at a deleted file on disk => paint
+    # silently disappeared). So first learn which suffixes are still alive.
+    used_suffixes = set()
+    for im in bpy.data.images:
+        if im in used_imgs:
+            suf = _decal_tag_suffix(im.name)
+            if suf:
+                used_suffixes.add(suf)
     for im in list(bpy.data.images):
-        if (im.name.startswith("PSP_Decal_") or im.name.startswith("PSP_Depth_")) \
-                and im not in used_imgs:
+        if (im.name.startswith("PSP_Decal_") or im.name.startswith("PSP_Depth_")
+                or im.name.startswith("PSP_Sil_")) and im not in used_imgs:
             suf = _decal_tag_suffix(im.name)
             try:
                 bpy.data.images.remove(im)
             except Exception:
                 pass
-            # Drop the per-tag file copy alongside the orphaned datablock.
-            if suf:
+            # Drop the per-tag file copies alongside the orphaned datablock,
+            # but NEVER for a suffix some other decal still references.
+            if suf and suf not in used_suffixes:
                 capdir = _capture_dir()
-                for pre, ext in (("paint_", ".png"), ("depth_", ".exr")):
+                for pre, ext in (("paint_", ".png"), ("depth_", ".exr"),
+                                 ("sil_", ".png")):
                     fp = os.path.join(capdir, pre + suf + ext)
                     try:
                         if os.path.exists(fp):
@@ -1257,7 +1270,7 @@ def _clear_decal_nodes(ob, tag=None):
 
 def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
                 shadeless=True, depth_img=None, occlude=True, occlude_bias=0.02,
-                facing_tol=0.05):
+                facing_tol=0.05, sil_img=None):
     """Sample `img` through the capture matrix and composite it onto every
     material of `ob`. Returns the number of materials wired.
 
@@ -1317,12 +1330,32 @@ def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
 
         vis_out = lt.outputs['Value']
 
-        # --- depth test (the real cure for paint on the far side) ---------
-        # Facing alone is not enough: on a curved model the far cheek can still
-        # face the camera through an opening, so paint printed there too. Compare
-        # this fragment's distance along the view axis against the depth actually
-        # recorded at capture time; anything further away was hidden.
-        if depth_img is not None:
+        # --- brute-force visibility gate: the capture's own silhouette ------
+        # capture.png is rendered with film_transparent=True, so its alpha is a
+        # pixel-perfect record of exactly what was on screen at capture time.
+        # Multiplying it into the mask means paint can ONLY ever land on pixels
+        # the camera actually saw: nothing on the far side, nothing hidden,
+        # nothing outside the frame. No float-depth threshold, so no cracky
+        # hairline flicker either. This is the real cure, and it replaces the
+        # depth test below (which only exists for old captured files).
+        if sil_img is not None:
+            stex = add('ShaderNodeTexImage', ox - 1100, oy - 1080, "siltex")
+            stex.image = sil_img
+            stex.extension = 'CLIP'
+            stex.interpolation = interp
+            stex.image.colorspace_settings.name = 'Non-Color'
+            nt.links.new(mp.outputs['Vector'], stex.inputs['Vector'])
+
+            silmul = add('ShaderNodeMath', ox - 900, oy - 760, "silmul")
+            silmul.operation = 'MULTIPLY'
+            nt.links.new(lt.outputs['Value'], silmul.inputs[0])
+            nt.links.new(stex.outputs['Alpha'], silmul.inputs[1])
+            vis_out = silmul.outputs['Value']
+
+        # --- depth test (legacy fallback for captures without silhouette) ----
+        # Kept only so old captured files still self-protect. Every new capture
+        # carries a silhouette image instead, which is strictly more reliable.
+        elif depth_img is not None:
             dtex = add('ShaderNodeTexImage', ox - 1100, oy - 1080, "depthtex")
             dtex.image = depth_img
             dtex.extension = 'CLIP'
@@ -1513,6 +1546,14 @@ class PSP_OT_decal_capture(bpy.types.Operator):
             self.report({'ERROR'}, "Could not write %s: %s" % (paint, e))
             return {'CANCELLED'}
 
+        # Brute-force silhouette: the virgin render's alpha IS the on-screen
+        # record for this capture. Stored per-tag so a later capture can never
+        # replace it, and so Photoshop flattening cannot destroy it.
+        try:
+            shutil.copyfile(cap, os.path.join(d, "sil_%s.png" % _sanitize(tag)))
+        except Exception:
+            pass
+
         sc.psp_proj_mat = [v for row in PV for v in row]
         sc.psp_proj_res = res
         sc.psp_capture = cap
@@ -1668,10 +1709,35 @@ class PSP_OT_decal_apply(bpy.types.Operator):
             else:
                 note = " (derived alpha on %d px)" % n
 
+        # The capture's own alpha is the hard "what was on screen" gate. Each
+        # capture keeps its own copy, so old sides keep their own silhouette.
+        simg = None
+        spath = os.path.join(_capture_dir(), "sil_%s.png" % _sanitize(tag))
+        if os.path.exists(spath):
+            sname = "PSP_Sil_" + _sanitize(tag)
+            simg = bpy.data.images.get(sname)
+            if simg is not None and bpy.path.abspath(simg.filepath) != spath:
+                bpy.data.images.remove(simg)
+                simg = None
+            if simg is None:
+                simg = bpy.data.images.load(spath, check_existing=False)
+                simg.name = sname
+            else:
+                simg.reload()
+            try:
+                simg.colorspace_settings.name = 'Non-Color'
+            except Exception:
+                pass
+
         # Depth map from capture time, so hidden surfaces reject paint. Each
         # capture gets its own loaded copy, so old sides keep their own test.
+        # Lifetime: the capture silhouette is a strictly stronger gate, so it
+        # supersedes depth whenever present (which also sidesteps the depth
+        # threshold's hairline flicker). Depth is the fallback for old captures.
         dimg = None
-        dpath = bpy.path.abspath(sc.psp_depth) if sc.psp_depth else ""
+        dpath = ""
+        if simg is None:
+            dpath = bpy.path.abspath(sc.psp_depth) if sc.psp_depth else ""
         if dpath and os.path.exists(dpath):
             # Same ownership rule as the paint: keep a per-tag copy so a later
             # capture cannot overwrite the depth map this side was applied with.
@@ -1695,8 +1761,8 @@ class PSP_OT_decal_apply(bpy.types.Operator):
                 dimg.colorspace_settings.name = 'Non-Color'
             except Exception:
                 pass
-        elif p.use_occlusion:
-            note += " (no depth map - re-capture to stop far-side paint)"
+        elif p.use_occlusion and simg is None:
+            note += " (no silhouette - re-capture to lock paint to the screen)"
 
         # Painted colour only comes back 1:1 under a neutral view transform.
         if p.force_standard_view:
@@ -1708,7 +1774,7 @@ class PSP_OT_decal_apply(bpy.types.Operator):
                         interp=p.interpolation, strength=p.decal_strength,
                         shadeless=p.shadeless, depth_img=dimg,
                         occlude=p.use_occlusion, occlude_bias=p.occlude_bias,
-                        facing_tol=p.facing_tol)
+                        facing_tol=p.facing_tol, sil_img=simg)
         if not n:
             self.report({'ERROR'}, "No node-based materials to wire.")
             return {'CANCELLED'}
