@@ -1330,14 +1330,15 @@ def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
 
         vis_out = lt.outputs['Value']
 
-        # --- brute-force visibility gate: the capture's own silhouette ------
+        # --- brute-force visibility gate, part 1: the capture's silhouette ----
         # capture.png is rendered with film_transparent=True, so its alpha is a
         # pixel-perfect record of exactly what was on screen at capture time.
         # Multiplying it into the mask means paint can ONLY ever land on pixels
-        # the camera actually saw: nothing on the far side, nothing hidden,
-        # nothing outside the frame. No float-depth threshold, so no cracky
-        # hairline flicker either. This is the real cure, and it replaces the
-        # depth test below (which only exists for old captured files).
+        # the camera actually saw. It kills anything outside the frame or hidden
+        # behind a nearer silhouette. It CANNOT kill far-side surfaces that can
+        # see the camera through the gap their own side makes (hair strands curl
+        # forward, so a front-facing strand also projects onto the far side of
+        # the head) - that is the depth gate's job, wired below.
         if sil_img is not None:
             stex = add('ShaderNodeTexImage', ox - 1100, oy - 1080, "siltex")
             stex.image = sil_img
@@ -1348,15 +1349,21 @@ def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
 
             silmul = add('ShaderNodeMath', ox - 900, oy - 760, "silmul")
             silmul.operation = 'MULTIPLY'
-            nt.links.new(lt.outputs['Value'], silmul.inputs[0])
+            nt.links.new(vis_out, silmul.inputs[0])
             nt.links.new(stex.outputs['Alpha'], silmul.inputs[1])
             vis_out = silmul.outputs['Value']
 
-        # --- depth test (legacy fallback for captures without silhouette) ----
-        # Kept only so old captured files still self-protect. Every new capture
-        # carries a silhouette image instead, which is strictly more reliable.
-        elif depth_img is not None:
-            dtex = add('ShaderNodeTexImage', ox - 1100, oy - 1080, "depthtex")
+        # --- brute-force visibility gate, part 2: capture-time depth ------
+        # The silhouette only said "this pixel was on screen". It says nothing
+        # about WHICH fragment that pixel belongs to: a far-side hair strand
+        # projects onto the very pixel its near-side twin occupied, so its
+        # silhouette alpha is 1 and it would pass the gate above. Comparing the
+        # fragment's distance along the view axis against the depth recorded at
+        # capture is the only thing that can reject it (visible surface is
+        # nearer). Both gates AND together: silhouette trims the rim, depth
+        # kills the far side.
+        if depth_img is not None:
+            dtex = add('ShaderNodeTexImage', ox - 1100, oy - 1360, "depthtex")
             dtex.image = depth_img
             dtex.extension = 'CLIP'
             dtex.interpolation = 'Closest'   # never blend across a depth edge
@@ -1367,31 +1374,31 @@ def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
             nt.links.new(mp.outputs['Vector'], dtex.inputs['Vector'])
 
             # fragment distance along the view axis = dot(P - cam_loc, fwd)
-            sub = add('ShaderNodeVectorMath', ox - 1300, oy - 1300, "possub")
+            sub = add('ShaderNodeVectorMath', ox - 1300, oy - 1580, "possub")
             sub.operation = 'SUBTRACT'
             sub.inputs[1].default_value = cam_loc
             nt.links.new(geo.outputs['Position'], sub.inputs[0])
 
-            fd = add('ShaderNodeVectorMath', ox - 1100, oy - 1300, "fragdist")
+            fd = add('ShaderNodeVectorMath', ox - 1100, oy - 1580, "fragdist")
             fd.operation = 'DOT_PRODUCT'
             fd.inputs[1].default_value = fwd
             nt.links.new(sub.outputs['Vector'], fd.inputs[0])
 
             # stored + bias; bias is in world units so it means the same thing
             # at any model scale. Occlusion off => a huge bias passes everything.
-            bias = add('ShaderNodeMath', ox - 900, oy - 1080, "depthbias")
+            bias = add('ShaderNodeMath', ox - 900, oy - 1360, "depthbias")
             bias.operation = 'ADD'
             bias.inputs[1].default_value = occlude_bias if occlude else 1.0e9
             nt.links.new(dtex.outputs['Color'], bias.inputs[0])
 
-            dcmp = add('ShaderNodeMath', ox - 720, oy - 1080, "depthcmp")
+            dcmp = add('ShaderNodeMath', ox - 720, oy - 1360, "depthcmp")
             dcmp.operation = 'LESS_THAN'
             nt.links.new(fd.outputs['Value'], dcmp.inputs[0])
             nt.links.new(bias.outputs['Value'], dcmp.inputs[1])
 
-            vmul = add('ShaderNodeMath', ox - 900, oy - 760, "vismul")
+            vmul = add('ShaderNodeMath', ox - 900, oy - 1080, "vismul")
             vmul.operation = 'MULTIPLY'
-            nt.links.new(lt.outputs['Value'], vmul.inputs[0])
+            nt.links.new(vis_out, vmul.inputs[0])
             nt.links.new(dcmp.outputs['Value'], vmul.inputs[1])
             vis_out = vmul.outputs['Value']
 
@@ -1731,13 +1738,12 @@ class PSP_OT_decal_apply(bpy.types.Operator):
 
         # Depth map from capture time, so hidden surfaces reject paint. Each
         # capture gets its own loaded copy, so old sides keep their own test.
-        # Lifetime: the capture silhouette is a strictly stronger gate, so it
-        # supersedes depth whenever present (which also sidesteps the depth
-        # threshold's hairline flicker). Depth is the fallback for old captures.
+        # Depth is a second, independent gate working WITH the silhouette, not
+        # instead of it: the silhouette trims the rim, depth kills fragments on
+        # the far side that still face the camera (e.g. hair strands behind the
+        # head that share a screen pixel with their near-side twin).
         dimg = None
-        dpath = ""
-        if simg is None:
-            dpath = bpy.path.abspath(sc.psp_depth) if sc.psp_depth else ""
+        dpath = bpy.path.abspath(sc.psp_depth) if sc.psp_depth else ""
         if dpath and os.path.exists(dpath):
             # Same ownership rule as the paint: keep a per-tag copy so a later
             # capture cannot overwrite the depth map this side was applied with.
@@ -1761,8 +1767,8 @@ class PSP_OT_decal_apply(bpy.types.Operator):
                 dimg.colorspace_settings.name = 'Non-Color'
             except Exception:
                 pass
-        elif p.use_occlusion and simg is None:
-            note += " (no silhouette - re-capture to lock paint to the screen)"
+        elif dpath:
+            note += " (depth map not found - far side is unprotected, re-capture)"
 
         # Painted colour only comes back 1:1 under a neutral view transform.
         if p.force_standard_view:
