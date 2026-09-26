@@ -1608,12 +1608,37 @@ def _clear_decal_nodes(ob, tag=None):
     return removed
 
 
-def _find_base_principled(nt, out):
-    """The Principled BSDF that actually feeds the material output.
+def _feeds_output(nt, node, out):
+    """True if `node` reaches the material output through the link graph."""
+    if out is None or node is None:
+        return False
+    seen = set()
+    stack = [out]
+    while stack:
+        cur = stack.pop()
+        if cur.name in seen:
+            continue
+        seen.add(cur.name)
+        if cur == node:
+            return True
+        for inp in cur.inputs:
+            for l in inp.links:
+                stack.append(l.from_node)
+    return False
 
-    Paint must be spliced into the shader that is really rendering, or it
-    disappears. Walk upstream from the output so a material whose surface goes
-    through a chain (or a legacy MixShader) still resolves to the right node.
+
+def _find_base_principled(nt, out):
+    """The Principled BSDF that ACTUALLY feeds the material output, or None.
+
+    Walks upstream from the output so a material whose surface goes through a
+    chain (or a legacy MixShader) still resolves to the right node.
+
+    NO blind fallback: a material can contain an unconnected orphan Principled
+    (a hand-baked material often does: Image Texture -> Output with the
+    Principled left floating). Returning that orphan made callers believe the
+    material was fine while the output was still fed by a raw colour - which the
+    DiffCol capture then rendered as BLACK. Only a connected node counts; callers
+    use _ensure_principled to create or reconnect one when this returns None.
     """
     if out is not None and out.inputs['Surface'].is_linked:
         n = out.inputs['Surface'].links[0].from_node
@@ -1630,11 +1655,10 @@ def _find_base_principled(nt, out):
             for inp in cur.inputs:
                 for l in inp.links:
                     fn = l.from_node
-                    if fn.type == 'BSDF_PRINCIPLED':
+                    if fn.type == 'BSDF_PRINCIPLED' and _feeds_output(nt, fn, out):
                         return fn
                     stack.append(fn)
-    prins = [n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED']
-    return prins[0] if prins else None
+    return None
 
 
 def _ensure_principled(nt, out):
@@ -1654,9 +1678,18 @@ def _ensure_principled(nt, out):
         return base
     src = out.inputs['Surface'].links[0].from_socket \
         if (out is not None and out.inputs['Surface'].is_linked) else None
-    base = nt.nodes.new('ShaderNodeBsdfPrincipled')
+
+    # Prefer REUSING an unconnected orphan Principled over adding a second one:
+    # a hand-wired material often has Image Texture -> Output with the Principled
+    # left floating. Adopt it, wire it up, and the graph ends up clean.
+    base = next((n for n in nt.nodes
+                 if n.type == 'BSDF_PRINCIPLED'
+                 and not _feeds_output(nt, n, out)), None)
+    if base is None:
+        base = nt.nodes.new('ShaderNodeBsdfPrincipled')
     base.label = "PSP_FIXED"        # not PSP_DECAL, so Remove Paint keeps it
-    base.location = (out.location.x - 320, out.location.y) if out else (0, 0)
+    if out is not None:
+        base.location = (out.location.x - 320, out.location.y)
     if src is not None:
         for l in list(out.inputs['Surface'].links):
             nt.links.remove(l)
@@ -2809,6 +2842,7 @@ class PSP_OT_bake_gltf(bpy.types.Operator):
             'color': sc.render.bake.use_pass_color,
             'margin': sc.render.bake.margin,
             'clear': sc.render.bake.use_clear,
+            's2a': sc.render.bake.use_selected_to_active,
             'vt': sc.view_settings.view_transform,
             'look': sc.view_settings.look,
             'exposure': sc.view_settings.exposure,
@@ -2852,13 +2886,46 @@ class PSP_OT_bake_gltf(bpy.types.Operator):
             sc.render.bake.use_pass_color = True
             sc.render.bake.margin = p.bake_margin
             sc.render.bake.use_clear = True
+            # A manual source->target bake leaves this ON; with it on, the bake
+            # needs the selected objects to be SOURCES and the active to be the
+            # target, so a single-object selection has an empty source set and
+            # dies with "No valid selected objects". This operator bakes the
+            # object onto ITSELF, so it must always be off.
+            sc.render.bake.use_selected_to_active = False
 
+            # Select ONLY the active mesh and bake through an explicit context
+            # override. bpy.ops.object.bake bakes every SELECTED EDITABLE
+            # object and reports "No valid selected objects" when what it sees
+            # is empty or invalid: objects outside the view layer raise on
+            # select_set, hidden ones are not editable, and a stale context
+            # (script/console/remote execution) may not carry the user's
+            # selection at all. The override pins the bake to exactly this
+            # object no matter what else the user happens to have selected
+            # (e.g. selecting a hidden source_mesh first, then Ctrl+clicking
+            # the target - a hidden object is not editable, so it can never
+            # be baked anyway, but the override makes that irrelevant).
             for o in bpy.data.objects:
-                o.select_set(False)
+                try:
+                    o.select_set(False)
+                except RuntimeError:
+                    pass
+            try:
+                if context.mode != 'OBJECT':
+                    bpy.ops.object.mode_set(mode='OBJECT')
+            except Exception:
+                pass
             ob.select_set(True)
             context.view_layer.objects.active = ob
+            context.view_layer.update()
+            if ob not in context.selected_editable_objects:
+                raise RuntimeError(
+                    "target mesh is not bakeable here (hidden, not in the view "
+                    "layer, or in a mode other than Object)")
 
-            bpy.ops.object.bake(type='DIFFUSE')
+            with context.temp_override(active_object=ob,
+                                       selected_objects=[ob],
+                                       selected_editable_objects=[ob]):
+                bpy.ops.object.bake(type='DIFFUSE')
         except Exception as ex:
             for nt, node in added:
                 try:
@@ -2954,6 +3021,7 @@ class PSP_OT_bake_gltf(bpy.types.Operator):
             sc.render.bake.use_pass_color = snaps['color']
             sc.render.bake.margin = snaps['margin']
             sc.render.bake.use_clear = snaps['clear']
+            sc.render.bake.use_selected_to_active = snaps['s2a']
             sc.view_settings.view_transform = snaps['vt']
             sc.view_settings.look = snaps['look']
             sc.view_settings.exposure = snaps['exposure']
