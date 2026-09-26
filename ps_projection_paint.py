@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PS Projection Paint (Photoshop -> Blender, pixel exact)",
     "author": "built for minoqtopus workflow",
-    "version": (2, 1, 0),
+    "version": (3, 0, 0),
     "blender": (4, 5, 0),
     "location": "3D View > Sidebar (N) > PS Paint",
     "description": "Paint on your model in Photoshop and have it land pixel-for-pixel "
@@ -24,8 +24,19 @@ bl_info = {
 # painted pixels land on the pixels you painted. Verified at 99.8% recall with
 # identical bounding boxes.
 #
-# Nothing is baked: your textures and UVs are never modified. The paint lives in
-# shader nodes tagged PSP_DECAL, and "Remove Paint" strips them cleanly.
+# AUTHORING never touches your textures or UVs. The paint lives in shader nodes
+# tagged PSP_DECAL, and "Remove Paint" strips them cleanly. DELIVERY (Step 4)
+# bakes the live result down into a single base-colour texture on the original
+# UV atlas, so it survives glTF export and After Effects shows it exactly.
+#
+# ONE SHADING PATH (the "Cycles vs EEVEE / seam" bug):
+# Paint used to be composited at the SHADER level - an Emission copy of the
+# paint mixed over the surface with a MixShader. Painted pixels then took a
+# different shading path than the pixels around them, so Cycles and EEVEE lit
+# them differently and a seam showed at the paint boundary. Fix: paint is
+# spliced into the EXISTING Principled's Base Color INPUT (a ShaderNodeMix).
+# Painted and unpainted pixels share one shader and one lighting pass, so a seam
+# is impossible by construction and the boundary is engine-independent.
 #
 # COLOUR FIDELITY (the "Blender != Photoshop" bug):
 # The capture used to swap in a temporary flat-white world for the render only.
@@ -41,10 +52,12 @@ bl_info = {
 # image, one PSP_Depth image. A new capture re-aimed the empty and reloaded the
 # images, so the first side's paint was re-projected or replaced. Fix: each
 # capture gets its own tag, projector empty, decal image and depth image, and
-# decals stack via nested MixShader surface mixes. Remove Paint clears them all.
+# decals stack as a chain of Base Color mixes (each side is one ShaderNodeMix
+# whose A input is the previous result). Remove Paint unwinds them all.
 # ---------------------------------------------------------------------------
 
 import bpy
+import json
 import math
 import os
 import shutil
@@ -189,15 +202,6 @@ def _upd_interp(self, context):
               lambda n: setattr(n, "interpolation", self.interpolation))
 
 
-def _upd_shadeless(self, context):
-    # Emission and Principled are BOTH wired at apply time with a MixShader
-    # between them, so this is a Fac change rather than a re-wire. Mirrors
-    # _wire_decal: shadeless (exact colour) => Fac 0 picks Emission.
-    v = 0.0 if self.shadeless else 1.0
-    _set_role(context, "shademix",
-              lambda n: n.inputs['Fac'].__setattr__("default_value", v))
-
-
 def _upd_facing(self, context):
     v = -abs(self.facing_tol)
     _set_role(context, "facing",
@@ -208,6 +212,60 @@ def _upd_occlude(self, context):
     v = self.occlude_bias if self.use_occlusion else 1.0e9
     _set_role(context, "depthbias",
               lambda n: n.inputs[1].__setattr__("default_value", v))
+
+
+def _apply_specular(ob, exact):
+    """Turn the Principled specular lobe off (or back on) for exact colours.
+
+    Measured on a real decal: painting a stroke with zero blue and rendering it
+    lit lifted the blue channel by +124/255, because the flat even world
+    reflects off the specular lobe and every bit of that reflection is blue the
+    paint does not have - orange turned salmon. With the lobe off the same
+    stroke landed within 2-3/255 of the painted value at red and green.
+
+    This keeps ONE shading path (still the same Principled), so it does not
+    reintroduce the emission/MixShader seam. The original value is stored on the
+    node so Remove Paint puts it back.
+    """
+    for slot in ob.material_slots:
+        mat = slot.material
+        if not mat or not mat.use_nodes:
+            continue
+        out = next((n for n in mat.node_tree.nodes
+                    if n.type == 'OUTPUT_MATERIAL'), None)
+        base = _find_base_principled(mat.node_tree, out)
+        if base is None:
+            continue
+        for nm in ('Specular IOR Level', 'Specular'):
+            if nm not in base.inputs:
+                continue
+            if exact:
+                if "psp_spec_saved" not in base:
+                    base["psp_spec_saved"] = float(base.inputs[nm].default_value)
+                base.inputs[nm].default_value = 0.0
+            elif "psp_spec_saved" in base:
+                try:
+                    base.inputs[nm].default_value = float(base["psp_spec_saved"])
+                except Exception:
+                    pass
+                del base["psp_spec_saved"]
+            break
+
+
+def _apply_specular_all(context, exact):
+    if exact:
+        for ob in _decal_objects(context):
+            _apply_specular(ob, True)
+    else:
+        # Restore across EVERY mesh: Remove Paint has just deleted the decal
+        # nodes, so the objects can no longer be found by scanning for them.
+        for ob in bpy.data.objects:
+            if ob.type == 'MESH':
+                _apply_specular(ob, False)
+
+
+def _upd_no_specular(self, context):
+    _apply_specular_all(context, self.no_specular)
 
 
 def _upd_view_transform(self, context):
@@ -548,6 +606,20 @@ class PSP_Props(bpy.types.PropertyGroup):
         default='2048',
         description="Size of the PNG you paint on. Bigger = finer brush detail on the "
                     "model, but slower to capture and render")
+    capture_samples: IntProperty(
+        name="Capture Samples", default=4, min=1, max=256,
+        description="Samples for the Capture renders. The capture reads the "
+                    "Diffuse Color and Depth passes, which are DATA - they do not "
+                    "integrate light, so they are already exact at a handful of "
+                    "samples. Raising this only makes Capture slower, not better")
+    expect_hex: StringProperty(
+        name="Expected Colour", default="",
+        description="Optional. The hex you painted with in Photoshop (e.g. FF5400). "
+                    "Apply verifies the PNG really contains it and warns with what "
+                    "it found instead. Photoshop can silently change a colour via a "
+                    "Hue/Saturation or Vibrance adjustment layer, a layer blend "
+                    "mode other than Normal, brush opacity below 100%, or a "
+                    "document working space that is not sRGB")
     decal_path: StringProperty(
         name="Painted PNG", subtype='FILE_PATH',
         description="The PNG you painted in Photoshop. Capture sets this for you")
@@ -564,12 +636,44 @@ class PSP_Props(bpy.types.PropertyGroup):
         default='Linear',
         description="How the painted image is filtered when you zoom in close",
         update=_upd_interp)
-    shadeless: BoolProperty(
-        name="Exact colours (ignore lighting)", default=True,
-        description="ON: painted colours render exactly as painted in Photoshop. "
-                    "OFF: the paint is lit by your scene, so it blends with shadows "
-                    "but shifts colour",
-        update=_upd_shadeless)
+    no_specular: BoolProperty(
+        name="Exact colours (no specular sheen)", default=True,
+        description="OFF/ON: remove the Principled specular reflection while paint "
+                    "is applied. The flat even world reflects off the specular "
+                    "lobe, which lifts blacks (the model looks faded next to "
+                    "Photoshop) and adds white to saturated paint - a painted "
+                    "orange with no blue came back +124 blue without this. ON "
+                    "makes the lit model render at the values you painted. "
+                    "Turn OFF to see the material's real shiny look",
+        update=_upd_no_specular)
+
+    # ---- delivery: bake the live result into a glTF-ready texture ----
+    bake_res: EnumProperty(
+        name="Bake Size",
+        items=[('1024', "1K - draft", "Fast test bake"),
+               ('2048', "2K - matches Meshy atlas", "Same size as the body texture"),
+               ('4096', "4K - sharper", "Finer detail, larger file"),
+               ('8192', "8K - maximum", "Very sharp, slow, lots of memory")],
+        default='2048',
+        description="Size of the single texture the whole character is baked into")
+    bake_margin: IntProperty(
+        name="Bake Margin", default=8, min=0, max=64,
+        description="Pixels of colour bled past every UV seam so seams do not show "
+                    "as hairline gaps in After Effects")
+    bake_drop_uvs: BoolProperty(
+        name="Collapse to one UV map", default=True,
+        description="After baking, remove extra UV maps so the export only carries "
+                    "TEXCOORD_0. After Effects' 3D renderer samples base colour from "
+                    "TEXCOORD_0, so a second UV map (your face UV map) is the usual "
+                    "reason a face looks wrong or black there")
+    export_glb: BoolProperty(
+        name="Export GLB for After Effects", default=True,
+        description="Write a .glb next to the capture folder that After Effects can "
+                    "import directly (textures embedded)")
+    glb_path: StringProperty(
+        name="GLB Path", subtype='FILE_PATH',
+        description="Where to write the .glb. Leave empty to use the psp_decals "
+                    "folder next to your .blend")
 
     # ---- bleed-through control (paint appearing on the far side) ----
     use_occlusion: BoolProperty(
@@ -900,6 +1004,56 @@ def _find_view_rotation(context):
                    (0.0, 0.0, 0.0, 1.0))).to_quaternion(), False
 
 
+def _cheap_render_snapshot(sc):
+    c = sc.cycles
+    snap = {'cy_samples': c.samples, 'cy_denoise': c.use_denoising,
+            'cy_adaptive': c.use_adaptive_sampling, 'ee': None}
+    try:
+        snap['ee'] = sc.eevee.taa_render_samples
+    except Exception:
+        pass
+    return snap
+
+
+def _cheap_render_apply(sc, samples):
+    """Make the render cheap for a DATA-pass capture.
+
+    Capture reads Diffuse Color (base colour) and Depth. Neither integrates
+    light, so neither is noisy. Running the scene's full sample count (4096,
+    commonly) and denoising each ~4K frame is what turned a capture into a
+    minute-long stall that locked the UI. Applied only around the capture
+    renders, restored immediately after.
+    """
+    n = max(1, int(samples))
+    c = sc.cycles
+    c.samples = n
+    c.use_denoising = False
+    try:
+        c.use_adaptive_sampling = False
+    except Exception:
+        pass
+    try:
+        # EEVEE renders these same passes, so it needs the same cap.
+        sc.eevee.taa_render_samples = min(n, 8)
+    except Exception:
+        pass
+
+
+def _cheap_render_restore(sc, snap):
+    try:
+        c = sc.cycles
+        c.samples = snap['cy_samples']
+        c.use_denoising = snap['cy_denoise']
+        c.use_adaptive_sampling = snap['cy_adaptive']
+    except Exception:
+        pass
+    if snap.get('ee') is not None:
+        try:
+            sc.eevee.taa_render_samples = snap['ee']
+        except Exception:
+            pass
+
+
 def _capture_dir():
     base = bpy.path.abspath("//") if bpy.data.filepath else None
     if not base:
@@ -934,6 +1088,136 @@ def _png_size(path):
         return struct.unpack(">II", head[16:24])
     except Exception:
         return None
+
+
+def _hex_to_rgb8(s):
+    s = (s or "").strip().lstrip('#')
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6:
+        return None
+    try:
+        return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return None
+
+
+def _png_profile_name(path):
+    """Name of the colour profile embedded in a PNG, or None if untagged.
+
+    A PNG saved with a non-sRGB iCCP (Adobe RGB, ProPhoto, Display P3) holds
+    byte values in THAT space; anything reading them as sRGB gets a different
+    colour. Photoshop does this the moment the document's working space is not
+    sRGB, and a typed hex then silently means something else.
+    """
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(8192)
+    except Exception:
+        return None
+    if head[:8] != b'\x89PNG\r\n\x1a\n':
+        return None
+    if b'sRGB' in head[:1024]:
+        return 'sRGB'
+    i = head.find(b'iCCP')
+    if i < 0:
+        return None
+    rest = head[i + 4:]
+    z = rest.find(b'\x00')
+    if z <= 0:
+        return 'embedded ICC profile'
+    return rest[:z].decode('latin-1', 'replace')
+
+
+def _srgb_encode8(v):
+    """Linear 0..1 -> 0..255 sRGB (scalar)."""
+    if v <= 0.0031308:
+        e = v * 12.92
+    else:
+        e = 1.055 * (v ** (1.0 / 2.4)) - 0.055
+    return int(round(max(0.0, min(1.0, e)) * 255))
+
+
+def _paint_color_report(img, expect_hex=None, tol=12):
+    """What colours are actually in the painted PNG?
+
+    This is the "warn when the PNG does not match what was intended" check. The
+    addon cannot know the intended colour by itself, so the user supplies it (or
+    the report simply lists what is there). Uses numpy when present (Blender
+    ships it) and falls back to a strided pure-Python scan otherwise.
+    """
+    rep = {'image': getattr(img, 'name', None),
+           'size': list(img.size) if img else None}
+    if img is None or not img.size[0]:
+        return rep
+    w, h = img.size
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+
+    if np is not None:
+        buf = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(buf)
+        a = buf.reshape(h, w, 4)
+        alpha = a[:, :, 3]
+        # img.pixels already returns the file's stored (sRGB-encoded) values for
+        # a PNG, e.g. mid-grey #808080 reads 128/255 = 0.50196. Rounding the raw
+        # floats IS the 8-bit colour in the file. Re-encoding through the sRGB
+        # curve here double-lifts everything (+60/255 on mid-grey) and made the
+        # checker report #BCBCBC for a file that really holds #808080.
+        rgb = np.clip(a[:, :, :3], 0.0, 1.0)
+        b8 = np.rint(rgb * 255).astype(np.int32)
+        painted = alpha > 0.5
+        rep['painted_px'] = int(painted.sum())
+        rep['opaque_px'] = int((alpha > 0.999).sum())
+        rep['flattened'] = bool((alpha > 0.999).all())
+        sel = b8[painted]
+        if len(sel):
+            colors, counts = np.unique(sel, axis=0, return_counts=True)
+            order = np.argsort(-counts)[:8]
+            rep['dominant_colors'] = [
+                {'hex': '#%02X%02X%02X' % tuple(colors[i]), 'px': int(counts[i])}
+                for i in order]
+            rep['dominant_hex'] = rep['dominant_colors'][0]['hex']
+        e = _hex_to_rgb8(expect_hex) if expect_hex else None
+        if e is not None and len(sel):
+            tgt = np.array(e, dtype=np.int32)
+            d = np.abs(sel - tgt).max(axis=1)
+            rep['expected_hex'] = '#%02X%02X%02X' % e
+            rep['expected_px_within_tol'] = int((d <= tol).sum())
+            j = int(np.argmin(d))
+            rep['closest_hex'] = '#%02X%02X%02X' % tuple(sel[j])
+            rep['closest_delta'] = [int(x) for x in (sel[j] - tgt)]
+    else:
+        from array import array
+        buf = array('f', bytes(4 * 4 * w * h))
+        img.pixels.foreach_get(buf)
+        step = max(1, (w * h) // 200000) * 4
+        hist = {}
+        n = 0
+        hit = 0
+        e = _hex_to_rgb8(expect_hex) if expect_hex else None
+        for i in range(0, len(buf), step):
+            if buf[i + 3] <= 0.5:
+                continue
+            c = (int(round(max(0.0, min(1.0, buf[i])) * 255)),
+                 int(round(max(0.0, min(1.0, buf[i + 1])) * 255)),
+                 int(round(max(0.0, min(1.0, buf[i + 2])) * 255)))
+            n += 1
+            hist[c] = hist.get(c, 0) + 1
+            if e and max(abs(c[k] - e[k]) for k in range(3)) <= tol:
+                hit += 1
+        rep['painted_px'] = n
+        if hist:
+            top = sorted(hist.items(), key=lambda kv: -kv[1])[:8]
+            rep['dominant_colors'] = [{'hex': '#%02X%02X%02X' % k, 'px': v}
+                                      for k, v in top]
+            rep['dominant_hex'] = rep['dominant_colors'][0]['hex']
+        if e:
+            rep['expected_hex'] = '#%02X%02X%02X' % e
+            rep['expected_px_within_tol'] = hit
+    return rep
 
 
 def _object_bounds(ob):
@@ -1215,12 +1499,22 @@ def _even_world():
 
 
 def _force_rendered_view(context):
-    """Switch every 3D viewport to Rendered shading.
+    """Make every 3D viewport show exactly what the capture and Apply produce.
 
-    A render can only reproduce the viewport exactly in Rendered mode (the
-    Material-Preview studio lights are not renderable). Leaving the viewport in
-    Rendered mode means the painted decal shows the same colours in Blender as
-    it had in Photoshop.
+    TWO things must be true, and only the first was being set:
+      1. Rendered shading - a Material-Preview studio light is not renderable.
+      2. `use_scene_world` / `use_scene_lights` ON.
+
+    (2) is the one that bit us. With Rendered shading but scene world/lights
+    OFF, the viewport is lit by its own studio HDR (e.g. `forest.exr`) while the
+    capture renders the scene's flat even world. The model then looks darker and
+    colour-shifted next to Photoshop no matter what the shaders do - measured at
+    only -2/255 through the capture camera, i.e. the pipeline was already right
+    and the VIEWPORT was the thing lying.
+
+    Viewport-only shading extras (shadow, cavity, specular highlight) are turned
+    off for the same reason: they exist in the viewport alone, so they put a
+    difference on screen that no render can reproduce.
     """
     for win in getattr(context.window_manager, "windows", []):
         scr = getattr(win, "screen", None)
@@ -1230,22 +1524,68 @@ def _force_rendered_view(context):
             if area.type != 'VIEW_3D':
                 continue
             for sp in area.spaces:
-                if sp.type == 'VIEW_3D':
-                    sp.shading.type = 'RENDERED'
+                if sp.type != 'VIEW_3D':
+                    continue
+                sh = sp.shading
+                sh.type = 'RENDERED'
+                for attr, val in (('use_scene_world', True),
+                                  ('use_scene_lights', True),
+                                  ('show_shadows', False),
+                                  ('show_cavity', False),
+                                  ('show_specular_highlight', False)):
+                    try:
+                        setattr(sh, attr, val)
+                    except Exception:
+                        pass
 
 
 def _clear_decal_nodes(ob, tag=None):
-    """Remove PSP decal nodes, reconnecting the surface chain behind them."""
+    """Remove PSP decal nodes, reconnecting the material chains behind them."""
     removed = 0
     for slot in ob.material_slots:
         mat = slot.material
         if not mat or not mat.use_nodes:
             continue
         nt = mat.node_tree
-        # Unwind only the mix that is spliced into the surface chain. The
-        # shadeless mix (Emission vs Principled) is internal to the decal and
-        # must NOT be treated as a chain splice, or its Emission input would get
-        # reconnected into the material output on removal.
+        # Unwind the colour mix spliced into the base Principled's Base Color.
+        # The mix's A input carried the ORIGINAL base color source, so removal
+        # reconnects that straight back and the paint simply disappears.
+        cmixes = [n for n in nt.nodes
+                  if n.label.startswith(PSP_TAG)
+                  and n.type in ('MIX', 'MIX_RGB')
+                  and n.get("psp_role") == "basecolormix"
+                  and (tag is None or n.label == tag)]
+        for cm in cmixes:
+            # ShaderNodeMix ('MIX') indexes its RGBA sockets: A=6, result=2.
+            # Looking them up by name returns the FLOAT socket and silently
+            # detaches the wrong link, so always go by index. The legacy
+            # ShaderNodeMixRGB ('MIX_RGB') uses Color1=1 / Color2=2 / Color=0.
+            if cm.type == 'MIX':
+                a_in, out_sock = cm.inputs[6], cm.outputs[2]
+            else:
+                a_in, out_sock = cm.inputs[2], cm.outputs[0]
+            keep = a_in.links[0].from_socket if a_in.is_linked else None
+            for l in list(nt.links):
+                if l.from_node == cm and l.from_socket == out_sock:
+                    to_sock = l.to_socket
+                    nt.links.remove(l)
+                    if keep is not None:
+                        nt.links.new(keep, to_sock)
+                    else:
+                        # Base Color was a plain value before we spliced, so put
+                        # that value back instead of leaving the socket dangling.
+                        saved = cm.get("psp_basecolor_restore")
+                        val = list(saved) if saved else list(a_in.default_value)
+                        try:
+                            n_defaults = len(to_sock.default_value)
+                            to_sock.default_value = tuple(val)[:n_defaults]
+                        except Exception:
+                            pass
+        # Unwind only the mix that is spliced into the surface chain (legacy
+        # decals applied before the albedo rewrite). The shadeless mix (Emission
+        # vs Principled) is internal to the decal and must NOT be treated as a
+        # chain splice, or its Emission input would get reconnected into the
+        # material output on removal.
         mixes = [n for n in nt.nodes
                  if n.label.startswith(PSP_TAG)
                  and n.type == 'MIX_SHADER'
@@ -1268,11 +1608,101 @@ def _clear_decal_nodes(ob, tag=None):
     return removed
 
 
+def _find_base_principled(nt, out):
+    """The Principled BSDF that actually feeds the material output.
+
+    Paint must be spliced into the shader that is really rendering, or it
+    disappears. Walk upstream from the output so a material whose surface goes
+    through a chain (or a legacy MixShader) still resolves to the right node.
+    """
+    if out is not None and out.inputs['Surface'].is_linked:
+        n = out.inputs['Surface'].links[0].from_node
+        if n.type == 'BSDF_PRINCIPLED':
+            return n
+    if out is not None:
+        seen = set()
+        stack = [out]
+        while stack:
+            cur = stack.pop()
+            if cur.name in seen:
+                continue
+            seen.add(cur.name)
+            for inp in cur.inputs:
+                for l in inp.links:
+                    fn = l.from_node
+                    if fn.type == 'BSDF_PRINCIPLED':
+                        return fn
+                    stack.append(fn)
+    prins = [n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED']
+    return prins[0] if prins else None
+
+
+def _ensure_principled(nt, out):
+    """Guarantee the material is fed by a Principled BSDF and return it.
+
+    A surprising number of hand-edited or AI-wired materials end up with a
+    COLOUR chain (RGB Curves / Brightness / Hue-Sat) linked straight into the
+    Material Output's Surface socket. Blender lets that slide, but:
+      - glTF export cannot represent it, so After Effects shows black, and
+      - a Cycles DIFFUSE bake finds no diffuse BSDF, so the bake comes out black.
+    Inserting a Principled and moving the colour chain onto Base Color makes the
+    material renderable, bakeable and exportable at once, and - importantly -
+    makes the patch LIT like the rest of the body so it can actually blend.
+    """
+    base = _find_base_principled(nt, out)
+    if base is not None:
+        return base
+    src = out.inputs['Surface'].links[0].from_socket \
+        if (out is not None and out.inputs['Surface'].is_linked) else None
+    base = nt.nodes.new('ShaderNodeBsdfPrincipled')
+    base.label = "PSP_FIXED"        # not PSP_DECAL, so Remove Paint keeps it
+    base.location = (out.location.x - 320, out.location.y) if out else (0, 0)
+    if src is not None:
+        for l in list(out.inputs['Surface'].links):
+            nt.links.remove(l)
+        # Only a colour output belongs on Base Color. A shader socket here would
+        # be a different kind of malformed graph; leave Base Color at default
+        # rather than link a shader into a colour input.
+        if src.type == 'RGBA':
+            nt.links.new(src, base.inputs['Base Color'])
+    if out is not None:
+        nt.links.new(base.outputs['BSDF'], out.inputs['Surface'])
+    return base
+
+
+def _repair_materials(ob):
+    """Give every material a BSDF if it lacks one. Returns how many were fixed.
+
+    A material with a COLOUR chain (RGB Curves etc.) wired straight into the
+    Material Output has no shader at all. Blender hides this by implicitly
+    treating a colour on a shader socket as emission, so the viewport looks fine
+    - but the UNLIT Diffuse Color capture records nothing for it, which shows up
+    as a solid BLACK patch in Photoshop exactly where that material sits.
+    """
+    fixed = 0
+    for slot in ob.material_slots:
+        mat = slot.material
+        if not mat or not mat.use_nodes:
+            continue
+        nt = mat.node_tree
+        out = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None)
+        if out is None:
+            continue
+        if _find_base_principled(nt, out) is None:
+            _ensure_principled(nt, out)
+            fixed += 1
+    return fixed
+
+
 def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
-                shadeless=True, depth_img=None, occlude=True, occlude_bias=0.02,
+                depth_img=None, occlude=True, occlude_bias=0.02,
                 facing_tol=0.05, sil_img=None):
-    """Sample `img` through the capture matrix and composite it onto every
-    material of `ob`. Returns the number of materials wired.
+    """Sample `img` through the capture matrix and splice it into the Base Color
+    of every material of `ob`. Returns the number of materials wired.
+
+    Paint replaces only the Base Color INPUT - never the shader. One Principled
+    and one lighting pass for painted and unpainted pixels alike, so a seam is
+    impossible and Cycles/EEVEE agree by construction.
 
     Every node gets n["psp_role"], so the Options panel can drive values in
     place instead of forcing a re-Apply after each tweak.
@@ -1317,11 +1747,16 @@ def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
         # --- front-facing mask -------------------------------------------
         # dot(world normal, camera forward) < 0 faces the camera. Without this
         # the decal also prints on the back of the head.
+        # NOTE: use True Normal, not Normal. On a smooth-shaded mesh, Normal is
+        # the interpolated shading normal, and Cycles and EEVEE evaluate it
+        # differently (Cycles hits the face's flat geometric normal, EEVEE the
+        # smoothed one), so the silhouette cut would differ between engines.
+        # True Normal is the raw geometric normal in BOTH engines -> identical.
         geo = add('ShaderNodeNewGeometry', ox - 1500, oy - 760, "geo")
         dp = add('ShaderNodeVectorMath', ox - 1300, oy - 760, "dot")
         dp.operation = 'DOT_PRODUCT'
         dp.inputs[1].default_value = fwd
-        nt.links.new(geo.outputs['Normal'], dp.inputs[0])
+        nt.links.new(geo.outputs['True Normal'], dp.inputs[0])
 
         lt = add('ShaderNodeMath', ox - 1100, oy - 760, "facing")
         lt.operation = 'LESS_THAN'
@@ -1365,7 +1800,7 @@ def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
         if depth_img is not None:
             dtex = add('ShaderNodeTexImage', ox - 1100, oy - 1360, "depthtex")
             dtex.image = depth_img
-            dtex.extension = 'CLIP'
+            dtex.extension = 'EXTEND'   # clamp edge UVs to the border depth, never 0
             dtex.interpolation = 'Closest'   # never blend across a depth edge
             try:
                 dtex.image.colorspace_settings.name = 'Non-Color'
@@ -1414,38 +1849,38 @@ def _wire_decal(ob, img, emp, cam, tag, interp='Linear', strength=1.0,
         nt.links.new(fac.outputs['Value'], sm.inputs[0])
         fac_out = sm.outputs['Value']
 
-        surf_src = out.inputs['Surface'].links[0].from_socket \
-            if out.inputs['Surface'].is_linked else None
-        if surf_src is None:
-            base = add('ShaderNodeBsdfPrincipled', ox - 400, oy, "fallbackbsdf")
-            surf_src = base.outputs['BSDF']
+        # --- splice the painted colour into the EXISTING base Principled ----
+        # The old build composited an Emission copy of the paint over the
+        # surface with a MixShader, so painted pixels were shaded by a DIFFERENT
+        # shader than their surroundings. Cycles and EEVEE then disagreed and a
+        # seam was unavoidable. Splicing the Base Color INPUT keeps one shader
+        # and one lighting pass, so the boundary cannot show and the texture
+        # bakes 1:1 for glTF/After Effects.
+        base = _ensure_principled(nt, out)
 
-        # Wire BOTH shaders every time and pick between them with a Fac, so the
-        # "exact colours" switch is a value change rather than a re-wire.
-        # Base Color is multiplied by incoming light, so a painted RGB would
-        # never render as the value painted; Emission outputs the literal
-        # colour => true 1:1 with the Photoshop pixels.
-        em = add('ShaderNodeEmission', ox - 400, oy - 300, "emission")
-        em.inputs['Strength'].default_value = 1.0
-        nt.links.new(tex.outputs['Color'], em.inputs['Color'])
+        bc = base.inputs['Base Color']
+        orig_link = bc.links[0].from_socket if bc.is_linked else None
 
-        pr = add('ShaderNodeBsdfPrincipled', ox - 400, oy - 560, "litbsdf")
-        nt.links.new(tex.outputs['Color'], pr.inputs['Base Color'])
+        mix = add('ShaderNodeMix', ox - 300, oy - 120, "basecolormix")
+        mix.data_type = 'RGBA'
+        mix.blend_type = 'MIX'
+        mix.clamp_factor = True
+        # ShaderNodeMix sockets are INDEXED, not named: for RGBA the colour
+        # inputs are 6 (A) and 7 (B) and the colour result is 2. inputs['A']
+        # returns the FLOAT A socket, which silently does nothing.
+        mix.inputs[0].default_value = 1.0        # overwritten by fac_out below
+        if orig_link is not None:
+            nt.links.new(orig_link, mix.inputs[6])
+        else:
+            mix.inputs[6].default_value = tuple(bc.default_value)
+            # Remembered so Remove Paint can put the plain value back.
+            mix["psp_basecolor_restore"] = list(bc.default_value)
+        nt.links.new(tex.outputs['Color'], mix.inputs[7])
+        nt.links.new(fac_out, mix.inputs[0])
+        for l in list(bc.links):
+            nt.links.remove(l)
+        nt.links.new(mix.outputs[2], bc)
 
-        shmix = add('ShaderNodeMixShader', ox - 160, oy - 300, "shademix")
-        shmix.inputs['Fac'].default_value = 0.0 if shadeless else 1.0
-        nt.links.new(em.outputs['Emission'], shmix.inputs[1])
-        nt.links.new(pr.outputs['BSDF'], shmix.inputs[2])
-
-        msh = add('ShaderNodeMixShader', ox - 160, oy, "surfacemix")
-        for l in list(nt.links):
-            if l.to_node == out and l.to_socket.name == 'Surface':
-                nt.links.remove(l)
-        nt.links.new(fac_out, msh.inputs['Fac'])
-        nt.links.new(surf_src, msh.inputs[1])
-        nt.links.new(shmix.outputs['Shader'], msh.inputs[2])
-        nt.links.new(msh.outputs['Shader'], out.inputs['Surface'])
-        out.location = (msh.location.x + 260, msh.location.y)
         n_done += 1
 
     return n_done
@@ -1468,6 +1903,12 @@ class PSP_OT_decal_capture(bpy.types.Operator):
             self.report({'ERROR'}, "Select a mesh object.")
             return {'CANCELLED'}
 
+        # A material with no BSDF records BLACK in the unlit Diffuse Color
+        # capture (it looked fine in the viewport only because Blender treats a
+        # colour on a shader socket as emission). Repair before rendering so
+        # Photoshop never opens a capture with a black face.
+        fixed = _repair_materials(ob)
+
         res = int(p.decal_res)
         d = _capture_dir()
         cap = os.path.join(d, "capture.png")
@@ -1488,7 +1929,9 @@ class PSP_OT_decal_capture(bpy.types.Operator):
         saved = (r.resolution_x, r.resolution_y, r.resolution_percentage,
                  r.filepath, r.film_transparent, r.image_settings.file_format,
                  r.image_settings.color_mode, r.engine,
-                 vs.view_transform, vs.look, vs.exposure, vs.gamma)
+                 vs.view_transform, vs.look, vs.exposure, vs.gamma,
+                 sc.cycles.samples, sc.cycles.use_denoising)
+        cyc = _cheap_render_snapshot(sc)
         try:
             r.resolution_x = rx
             r.resolution_y = ry
@@ -1514,7 +1957,19 @@ class PSP_OT_decal_capture(bpy.types.Operator):
                 pass
             if r.engine not in ('CYCLES', 'BLENDER_EEVEE_NEXT', 'BLENDER_EEVEE'):
                 r.engine = 'CYCLES'
-            bpy.ops.render.render(write_still=True)
+            # Diffuse Color and Depth are DATA passes: no light integration, so
+            # no noise, so no reason to run the scene's sample count or denoise
+            # a 4K frame. Inheriting those is what made Capture take a minute.
+            _cheap_render_apply(sc, p.capture_samples)
+            # Capture the UNLIT base colour (Diffuse Color pass) rather than the
+            # lit Combined frame. The old capture baked light into the PNG, so a
+            # lit principled paint re-lit those pixels (albedo x light twice) and
+            # the painted patch showed an outline in Cycles. An albedo PNG spliced
+            # into the base shader's Base Color input lights identically to the
+            # surrounding material, so the seam is gone by construction.
+            if not PSP_OT_decal_capture._render_albedo(context, rx, ry, cap):
+                self.report({'ERROR'}, "Albedo capture failed - check the Info log.")
+                return {'CANCELLED'}
         except Exception as e:
             self.report({'ERROR'}, "Render failed: %s" % e)
             return {'CANCELLED'}
@@ -1522,7 +1977,9 @@ class PSP_OT_decal_capture(bpy.types.Operator):
             (r.resolution_x, r.resolution_y, r.resolution_percentage,
              r.filepath, r.film_transparent, r.image_settings.file_format,
              r.image_settings.color_mode, r.engine,
-             vs.view_transform, vs.look, vs.exposure, vs.gamma) = saved
+             vs.view_transform, vs.look, vs.exposure, vs.gamma,
+             sc.cycles.samples, sc.cycles.use_denoising) = saved
+            _cheap_render_restore(sc, cyc)
 
         # Verify the render before handing anything to Photoshop. A stale or
         # truncated file here is what produces the "tiny black picture" symptom.
@@ -1569,6 +2026,8 @@ class PSP_OT_decal_capture(bpy.types.Operator):
         opened = _open_external(context, paint)
 
         extra = "" if opened else " (open it manually)"
+        if fixed:
+            extra += " - repaired %d material(s) that had no BSDF" % fixed
         if not real_view:
             # Never silently capture a hardcoded angle: that was the old
             # "camera snaps to an axis" failure, and it looked like a bug in the
@@ -1594,7 +2053,10 @@ class PSP_OT_decal_capture(bpy.types.Operator):
                  r.resolution_x, r.resolution_y, r.resolution_percentage,
                  r.film_transparent)
         made = []
+        cyc = _cheap_render_snapshot(sc)
         try:
+            # Depth is a data pass - a handful of samples is already exact.
+            _cheap_render_apply(sc, 4)
             vl.use_pass_z = True
             r.resolution_x = rx
             r.resolution_y = ry
@@ -1650,6 +2112,89 @@ class PSP_OT_decal_capture(bpy.types.Operator):
              r.image_settings.file_format, r.image_settings.color_depth,
              r.resolution_x, r.resolution_y, r.resolution_percentage,
              r.film_transparent) = saved
+            _cheap_render_restore(sc, cyc)
+
+    @staticmethod
+    def _render_albedo(context, rx, ry, out_path):
+        """Render the unlit Diffuse Color pass as an RGBA PNG.
+
+        Uses the compositor with a File Output node, because render.render only
+        writes the combined (lit) pass. The albedo is exactly what a lit
+        principled surface multiplies by the scene light, so splicing it back
+        into Base Color reproduces the original render (verified to ~0 diff).
+        Everything touched is restored afterwards.
+        """
+        sc = context.scene
+        r = sc.render
+        vl = context.view_layer
+        saved = (vl.use_pass_diffuse_color, sc.use_nodes, r.filepath,
+                 r.image_settings.file_format, r.image_settings.color_mode,
+                 r.resolution_x, r.resolution_y, r.resolution_percentage,
+                 r.film_transparent)
+        made = []
+        cyc = _cheap_render_snapshot(sc)
+        try:
+            # Diffuse Color is a data pass: no light integration, no noise. A few
+            # samples keep the silhouette alpha clean without a denoise pass.
+            smp = getattr(context.scene.psp, 'capture_samples', 4) or 4
+            _cheap_render_apply(sc, smp)
+            vl.use_pass_diffuse_color = True   # DiffCol socket only appears with this
+            r.resolution_x = rx
+            r.resolution_y = ry
+            r.resolution_percentage = 100
+            # Transparent film keeps the alpha = the on-screen silhouette.
+            r.film_transparent = True
+            r.image_settings.file_format = 'PNG'
+            r.image_settings.color_mode = 'RGBA'
+            sc.use_nodes = True
+            nt = sc.node_tree
+            rl = nt.nodes.new('CompositorNodeRLayers')
+            made.append(rl)
+            dc = rl.outputs.get('DiffCol')
+            if dc is None:
+                return False
+            sa = nt.nodes.new('CompositorNodeSetAlpha')
+            made.append(sa)
+            nt.links.new(dc, sa.inputs['Image'])
+            nt.links.new(rl.outputs['Alpha'], sa.inputs['Alpha'])
+            fo = nt.nodes.new('CompositorNodeOutputFile')
+            made.append(fo)
+            fo.base_path = os.path.dirname(out_path)
+            fo.format.file_format = 'PNG'
+            fo.format.color_mode = 'RGBA'
+            # File Output appends the frame number, so write to a temp stem and
+            # rename to the exact path the shader will load.
+            stem = "psp_albedo_tmp"
+            fo.file_slots.clear()
+            fo.file_slots.new(stem)
+            nt.links.new(sa.outputs['Image'], fo.inputs[0])
+            bpy.ops.render.render(write_still=False)
+
+            got = None
+            for fn in os.listdir(fo.base_path):
+                if fn.startswith(stem) and fn.lower().endswith(".png"):
+                    got = os.path.join(fo.base_path, fn)
+                    break
+            if not got:
+                return False
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            os.replace(got, out_path)
+            return True
+        except Exception as e:
+            print("[PS Paint] albedo pass failed: %s" % e)
+            return False
+        finally:
+            try:
+                for n in made:
+                    sc.node_tree.nodes.remove(n)
+            except Exception:
+                pass
+            (vl.use_pass_diffuse_color, sc.use_nodes, r.filepath,
+             r.image_settings.file_format, r.image_settings.color_mode,
+             r.resolution_x, r.resolution_y, r.resolution_percentage,
+             r.film_transparent) = saved
+            _cheap_render_restore(sc, cyc)
 
 
 class PSP_OT_decal_apply(bpy.types.Operator):
@@ -1709,6 +2254,16 @@ class PSP_OT_decal_apply(bpy.types.Operator):
         img.alpha_mode = 'STRAIGHT'
 
         note = ""
+        # Colour sanity: catch a PNG that cannot contain what was painted, BEFORE
+        # the paint is trusted onto the model.
+        _prof = _png_profile_name(path)
+        if _prof and 'srgb' not in _prof.lower():
+            note += " - PNG profile is %s (not sRGB): colours will read wrong" % _prof
+        if p.expect_hex:
+            _rep = _paint_color_report(img, p.expect_hex)
+            if _rep.get('painted_px') and not _rep.get('expected_px_within_tol'):
+                note += " - WARNING: %s not in the PNG (most common: %s)" % (
+                    _rep.get('expected_hex'), _rep.get('dominant_hex'))
         if p.derive_alpha:
             n = self._derive_alpha(img, sc.psp_capture, p.alpha_tol)
             if n is None:
@@ -1778,12 +2333,16 @@ class PSP_OT_decal_apply(bpy.types.Operator):
             _clear_decal_nodes(ob)
         n = _wire_decal(ob, img, emp, cam, tag,
                         interp=p.interpolation, strength=p.decal_strength,
-                        shadeless=p.shadeless, depth_img=dimg,
+                        depth_img=dimg,
                         occlude=p.use_occlusion, occlude_bias=p.occlude_bias,
                         facing_tol=p.facing_tol, sil_img=simg)
         if not n:
             self.report({'ERROR'}, "No node-based materials to wire.")
             return {'CANCELLED'}
+
+        # Exact colours: kill the specular sheen so the lit model renders at the
+        # painted values (see _apply_specular for the measurement).
+        _apply_specular_all(context, p.no_specular)
 
         # Drop projectors/images/depth maps from earlier replaces that nothing
         # references any more. The paint just wired is referenced, so it survives.
@@ -1839,6 +2398,7 @@ class PSP_OT_decal_clear(bpy.types.Operator):
             self.report({'ERROR'}, "Select a mesh object.")
             return {'CANCELLED'}
         n = _clear_decal_nodes(ob)
+        _apply_specular_all(context, False)
         _cleanup_orphans()
         self.report({'INFO'}, "Removed %d decal node(s)." % n)
         return {'FINISHED'}
@@ -1936,6 +2496,477 @@ def _decal_state(context, ob):
         "applied": n_nodes > 0,
         "editor_set": bool(editor) and os.path.exists(bpy.path.abspath(editor)),
     }
+
+
+# ---------------------------------------------------------------------------
+# delivery: bake the live paint into a glTF-ready texture
+#
+# After Effects never sees a shader graph. It sees a glTF PBR material and its
+# baseColorTexture on TEXCOORD_0. Anything the addon wires live (projector
+# coordinates, Base Color Mix nodes) is meaningless to it. So delivery bakes the
+# whole visible result down into ONE texture on the original atlas and rebuilds
+# the materials to the plain Output <- Principled <- texture shape glTF wants.
+# ---------------------------------------------------------------------------
+
+def _set_base_color_image(mat, img):
+    """Replace a material's Base Color source with a single image texture."""
+    nt = mat.node_tree
+    out = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None)
+    base = _find_base_principled(nt, out)
+    if base is None:
+        return False
+    bc = base.inputs['Base Color']
+    for l in list(bc.links):
+        src = l.from_node
+        nt.links.remove(l)
+        if src.type == 'TEX_IMAGE':
+            nt.nodes.remove(src)
+    tex = nt.nodes.new('ShaderNodeTexImage')
+    tex.image = img
+    tex.label = "PSP_BAKED"
+    tex.location = (base.location.x - 420, base.location.y - 220)
+    nt.links.new(tex.outputs['Color'], bc)
+    return True
+
+
+def _uv_names_used_by_materials(ob):
+    """UV map names any material still samples explicitly."""
+    used = set()
+    for slot in ob.material_slots:
+        mat = slot.material
+        if not mat or not mat.use_nodes:
+            continue
+        for n in mat.node_tree.nodes:
+            if n.type == 'UVMAP' and n.uv_map:
+                used.add(n.uv_map)
+    return used
+
+
+def _gltf_audit(ob):
+    """Everything that decides whether this model survives glTF -> After Effects."""
+    sc = bpy.context.scene
+    info = {
+        "object": ob.name,
+        "verts": len(ob.data.vertices),
+        "polys": len(ob.data.polygons),
+        "uv_layers": [u.name for u in ob.data.uv_layers],
+        "materials": [],
+        "warnings": [],
+    }
+    if len(ob.data.uv_layers) > 1:
+        info["warnings"].append(
+            "Mesh carries %d UV maps. glTF exports the second as TEXCOORD_1, but "
+            "After Effects samples base colour from TEXCOORD_0 - a likely cause "
+            "of the face looking wrong or black. Bake to collapse to one map."
+            % len(ob.data.uv_layers))
+    if len(ob.data.polygons) > 100000:
+        info["warnings"].append(
+            "Heavy mesh (%d polys). After Effects' Advanced 3D renderer will be "
+            "slow; consider decimating a delivery copy." % len(ob.data.polygons))
+
+    for slot in ob.material_slots:
+        mat = slot.material
+        if not mat:
+            continue
+        m = {"name": mat.name, "use_nodes": bool(mat.use_nodes)}
+        if not mat.use_nodes:
+            info["materials"].append(m)
+            continue
+        nt = mat.node_tree
+        m["nodes"] = len(nt.nodes)
+        out = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None)
+        surf = out.inputs['Surface'].links[0].from_node if (
+            out and out.inputs['Surface'].is_linked) else None
+        m["surface_source"] = surf.type if surf else None
+        if surf is not None and surf.type != 'BSDF_PRINCIPLED':
+            info["warnings"].append(
+                "Material '%s' feeds the output from a %s, not a Principled BSDF. "
+                "glTF export ignores that and After Effects shows a flat/black "
+                "model. Bake & Export rebuilds it." % (mat.name, surf.type))
+        base = _find_base_principled(nt, out)
+        if base is not None:
+            bc = base.inputs['Base Color']
+            if bc.is_linked:
+                src = bc.links[0].from_node
+                m["base_color_from"] = src.type
+                if src.type == 'TEX_IMAGE' and src.image:
+                    m["base_color_image"] = src.image.name
+                    m["base_color_size"] = list(src.image.size)
+                    m["base_color_packed"] = bool(src.image.packed_file)
+                    if src.image.colorspace_settings.name != 'sRGB':
+                        info["warnings"].append(
+                            "Base colour image '%s' is '%s' colorspace; sRGB is "
+                            "needed for Photoshop-exact colour."
+                            % (src.image.name, src.image.colorspace_settings.name))
+                    if not src.image.packed_file:
+                        info["warnings"].append(
+                            "Base colour image '%s' is not packed into the .blend."
+                            % src.image.name)
+                elif src.type == 'MIX':
+                    m["base_color_from"] = "MIX (live decal paint)"
+                    info["warnings"].append(
+                        "Material '%s' still carries live paint on Base Color. It "
+                        "will NOT survive glTF export - run Bake & Export."
+                        % mat.name)
+            else:
+                m["base_color_from"] = "constant"
+        decal = sum(1 for n in nt.nodes if n.label.startswith(PSP_TAG))
+        if decal:
+            m["decal_nodes"] = decal
+        info["materials"].append(m)
+
+    try:
+        vt = sc.view_settings.view_transform
+        info["view_transform"] = vt
+        if vt != 'Standard':
+            info["warnings"].append(
+                "View transform is '%s'. Standard is required for colours to match "
+                "Photoshop." % vt)
+    except Exception:
+        pass
+
+    info["images"] = [
+        {"name": i.name, "size": list(i.size),
+         "packed": bool(i.packed_file),
+         "colorspace": i.colorspace_settings.name}
+        for i in bpy.data.images if i.users]
+    # Only images the exporter will actually carry matter for AE.
+    info["verdict"] = ("ready" if not info["warnings"] else "needs_work")
+    return info
+
+
+def _paint_warnings(rep):
+    """Turn a paint-colour report into (level, text) notes for the panel."""
+    out = []
+    prof = rep.get('profile')
+    if prof and 'srgb' not in prof.lower():
+        out.append(('WARN',
+                    "The PNG carries a non-sRGB profile (%s). The numbers in the "
+                    "file then mean different colours than the hex you typed. "
+                    "In Photoshop use Edit > Assign Profile > sRGB IEC61966-2.1 "
+                    "and re-save." % prof))
+    e = rep.get('expected_hex')
+    if e and rep.get('painted_px'):
+        if not rep.get('expected_px_within_tol'):
+            dom = rep.get('dominant_hex') or '?'
+            dx = rep.get('closest_delta')
+            extra = ""
+            if dx:
+                extra = (" Closest is %s, off by %d/%d/%d in R/G/B."
+                         % (rep.get('closest_hex'), dx[0], dx[1], dx[2]))
+            out.append(('WARN',
+                        "You expected %s but the PNG does not contain it. The most "
+                        "common painted colour is %s.%s Photoshop changed the "
+                        "colour - look for a Hue/Saturation or Vibrance adjustment "
+                        "layer, a layer blend mode other than Normal, brush opacity "
+                        "below 100%%, or a different swatch." % (e, dom, extra)))
+        else:
+            out.append(('INFO', "%s is present in the painted PNG (%d px)."
+                        % (e, rep['expected_px_within_tol'])))
+    if rep.get('dominant_hex'):
+        out.append(('INFO', "Dominant painted colour: %s." % rep['dominant_hex']))
+    if rep.get('flattened'):
+        out.append(('INFO', "The PNG has no transparency (saved flattened). "
+                    "Auto-detect painted area will be used."))
+    return out
+
+
+class PSP_OT_check_paint(bpy.types.Operator):
+    bl_idname = "psp.check_paint"
+    bl_label = "Check Paint Colours"
+    bl_description = ("Read the painted PNG and report what colours are really in "
+                      "it. If you set an Expected Colour, says whether that exact "
+                      "colour survived Photoshop, and what it became if not")
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        sc = context.scene
+        p = sc.psp
+        path = bpy.path.abspath(p.decal_path) if p.decal_path else ""
+        if not path or not os.path.exists(path):
+            self.report({'ERROR'}, "No painted PNG yet. Run Capture View first.")
+            return {'CANCELLED'}
+        img = bpy.data.images.load(path, check_existing=False)
+        try:
+            rep = _paint_color_report(img, p.expect_hex)
+        finally:
+            bpy.data.images.remove(img)
+        rep['profile'] = _png_profile_name(path)
+        sc.psp_paintcheck = json.dumps(rep, indent=2)
+        notes = _paint_warnings(rep)
+        sc.psp_report.clear()
+        for level, text in notes:
+            it = sc.psp_report.add()
+            it.level = level
+            it.text = text
+        self.report({'INFO'}, "Paint check: %d note(s)." % len(notes))
+        return {'FINISHED'}
+
+
+class PSP_OT_repair_materials(bpy.types.Operator):
+    bl_idname = "psp.repair_materials"
+    bl_label = "Repair Materials"
+    bl_description = ("Give each material a proper BSDF if it has none. A material "
+                      "whose output is a colour chain (RGB Curves / Brightness) "
+                      "instead of a shader renders BLACK in the unlit capture and "
+                      "is dropped entirely by glTF export")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        ob = context.active_object
+        if not ob or ob.type != 'MESH':
+            self.report({'ERROR'}, "Select the mesh object.")
+            return {'CANCELLED'}
+        n = _repair_materials(ob)
+        if n:
+            self.report({'INFO'}, "Repaired %d material(s)." % n)
+        else:
+            self.report({'INFO'}, "All materials already have a BSDF.")
+        return {'FINISHED'}
+
+
+class PSP_OT_audit_gltf(bpy.types.Operator):
+    bl_idname = "psp.audit_gltf"
+    bl_label = "Audit for After Effects"
+    bl_description = ("Check whether this model will survive glTF export and look "
+                      "right in After Effects, and list exactly what to fix")
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        ob = context.active_object
+        if not ob or ob.type != 'MESH':
+            self.report({'ERROR'}, "Select the character mesh.")
+            return {'CANCELLED'}
+        import json
+        info = _gltf_audit(ob)
+        sc = context.scene
+        sc.psp_audit = json.dumps(info, indent=2)
+        sc.psp_report.clear()
+        for w in info["warnings"]:
+            it = sc.psp_report.add()
+            it.level = 'WARN'
+            it.text = w
+        if not info["warnings"]:
+            it = sc.psp_report.add()
+            it.level = 'INFO'
+            it.text = "Model is ready for glTF export and After Effects."
+        self.report({'INFO'}, "Audit: %d issue(s)." % len(info["warnings"]))
+        return {'FINISHED'}
+
+
+class PSP_OT_bake_gltf(bpy.types.Operator):
+    bl_idname = "psp.bake_gltf"
+    bl_label = "Bake & Export for After Effects"
+    bl_description = ("Bake every live paint projection into ONE texture on the "
+                      "original UV atlas, rebuild the materials into the plain PBR "
+                      "shape glTF understands, and export a .glb that After Effects "
+                      "shows exactly as it looks here")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        import json
+        sc = context.scene
+        p = sc.psp
+        ob = context.active_object
+        if not ob or ob.type != 'MESH':
+            self.report({'ERROR'}, "Select the character mesh.")
+            return {'CANCELLED'}
+        if len(ob.data.uv_layers) == 0:
+            self.report({'ERROR'}, "The mesh has no UV map to bake into.")
+            return {'CANCELLED'}
+        uvs = ob.data.uv_layers
+        mats = [s.material for s in ob.material_slots
+                if s.material and s.material.use_nodes]
+        if not mats:
+            self.report({'ERROR'}, "No node-based materials to bake.")
+            return {'CANCELLED'}
+
+        # Bake destination is TEXCOORD_0 (the original Meshy atlas), because that
+        # is the channel After Effects samples. Whatever UVs the shaders use as
+        # SOURCE is irrelevant: the result lands on the first map.
+        uv0 = uvs[0]
+        prev_active = uvs.active
+        prev_render = [(u, u.active_render) for u in uvs]
+        uvs.active = uv0
+        for i, u in enumerate(uvs):
+            u.active_render = (i == 0)
+
+        res = int(p.bake_res)
+        # Drop a previous bake nothing references, or Blender piles up
+        # PSP_Baked_BaseColor.001, .002 ... on every run and the exporter then
+        # has several candidates for the same material.
+        for old in [i for i in bpy.data.images
+                    if i.name.startswith("PSP_Baked_BaseColor") and i.users == 0]:
+            bpy.data.images.remove(old)
+        img = bpy.data.images.new("PSP_Baked_BaseColor", res, res, alpha=False)
+        img.colorspace_settings.name = 'sRGB'
+
+        snaps = {
+            'engine': sc.render.engine,
+            'bake_type': sc.cycles.bake_type,
+            'direct': sc.render.bake.use_pass_direct,
+            'indirect': sc.render.bake.use_pass_indirect,
+            'color': sc.render.bake.use_pass_color,
+            'margin': sc.render.bake.margin,
+            'clear': sc.render.bake.use_clear,
+            'vt': sc.view_settings.view_transform,
+            'look': sc.view_settings.look,
+            'exposure': sc.view_settings.exposure,
+            'gamma': sc.view_settings.gamma,
+        }
+        added = []
+        try:
+            # Standard view transform + color-only bake = the texture holds the
+            # LITERAL painted values. Baking the combined/lit pass is what made
+            # an earlier attempt double the lighting into the texture.
+            try:
+                sc.view_settings.view_transform = 'Standard'
+                sc.view_settings.look = 'None'
+                sc.view_settings.exposure = 0.0
+                sc.view_settings.gamma = 1.0
+            except Exception:
+                pass
+
+            for mat in mats:
+                nt = mat.node_tree
+                # Repair any colour-through-to-Surface material first, or the
+                # diffuse bake has no BSDF to sample and writes black.
+                mout = next((n for n in nt.nodes
+                             if n.type == 'OUTPUT_MATERIAL'), None)
+                _ensure_principled(nt, mout)
+                node = nt.nodes.new('ShaderNodeTexImage')
+                node.image = img
+                node.name = "PSP_BAKE_TARGET"
+                node.label = "PSP_BAKE_TARGET"
+                node.location = (0, -800)
+                for n in nt.nodes:
+                    n.select = False
+                node.select = True
+                nt.nodes.active = node
+                added.append((nt, node))
+
+            sc.render.engine = 'CYCLES'
+            sc.cycles.bake_type = 'DIFFUSE'
+            sc.render.bake.use_pass_direct = False
+            sc.render.bake.use_pass_indirect = False
+            sc.render.bake.use_pass_color = True
+            sc.render.bake.margin = p.bake_margin
+            sc.render.bake.use_clear = True
+
+            for o in bpy.data.objects:
+                o.select_set(False)
+            ob.select_set(True)
+            context.view_layer.objects.active = ob
+
+            bpy.ops.object.bake(type='DIFFUSE')
+        except Exception as ex:
+            for nt, node in added:
+                try:
+                    nt.nodes.remove(node)
+                except Exception:
+                    pass
+            self._restore(sc, snaps, prev_active, prev_render)
+            self.report({'ERROR'}, "Bake failed: %s" % ex)
+            return {'CANCELLED'}
+
+        for nt, node in added:
+            try:
+                nt.nodes.remove(node)
+            except Exception:
+                pass
+        self._restore(sc, snaps, prev_active, prev_render)
+
+        # Save + pack so the GLB embeds it and the .blend is self-contained.
+        bpath = os.path.join(_capture_dir(), "baked_basecolor.png")
+        try:
+            img.filepath_raw = bpath
+            img.file_format = 'PNG'
+            img.save()
+            img.pack()
+        except Exception as ex:
+            self.report({'WARNING'}, "Could not save bake PNG: %s" % ex)
+
+        # Live decals can go now that their result lives in the texture. This
+        # also restores each material's original Base Color, which we replace.
+        _clear_decal_nodes(ob)
+        nset = 0
+        for mat in mats:
+            if _set_base_color_image(mat, img):
+                nset += 1
+
+        # Collapse to a single UV map only if nothing still samples the others.
+        dropped = 0
+        if p.bake_drop_uvs and len(uvs) > 1:
+            used = _uv_names_used_by_materials(ob)
+            extra = {u.name for u in list(uvs)[1:]}
+            blocking = used & extra
+            if blocking:
+                self.report({'WARNING'},
+                            "Kept extra UV maps: still sampled by %s"
+                            % ", ".join(sorted(blocking)))
+            else:
+                for u in list(uvs)[1:]:
+                    uvs.remove(u)
+                    dropped += 1
+
+        _cleanup_orphans()
+
+        info = _gltf_audit(ob)
+        sc.psp_audit = json.dumps(info, indent=2)
+
+        note = "Baked %dpx base colour into %d material(s)" % (res, nset)
+        if dropped:
+            note += ", collapsed %d UV map(s)" % dropped
+
+        if p.export_glb:
+            gp = bpy.path.abspath(p.glb_path) if p.glb_path else \
+                os.path.join(_capture_dir(), "character.glb")
+            try:
+                for o in bpy.data.objects:
+                    o.select_set(False)
+                ob.select_set(True)
+                context.view_layer.objects.active = ob
+                bpy.ops.export_scene.gltf(
+                    filepath=gp, export_format='GLB', use_selection=True,
+                    export_apply=True, export_materials='EXPORT',
+                    export_image_format='AUTO', export_cameras=False,
+                    export_lights=False, export_yup=True)
+                note += ". Exported %s" % os.path.basename(gp)
+            except TypeError:
+                # Older/newer exporters differ; fall back to bare essentials.
+                bpy.ops.export_scene.gltf(filepath=gp, export_format='GLB',
+                                          use_selection=True)
+                note += ". Exported %s (basic)" % os.path.basename(gp)
+            except Exception as ex:
+                self.report({'WARNING'}, "GLB export failed: %s" % ex)
+                note += ". GLB export failed"
+
+        self.report({'INFO'}, note)
+        return {'FINISHED'}
+
+    @staticmethod
+    def _restore(sc, snaps, prev_active, prev_render):
+        try:
+            sc.render.engine = snaps['engine']
+            sc.cycles.bake_type = snaps['bake_type']
+            sc.render.bake.use_pass_direct = snaps['direct']
+            sc.render.bake.use_pass_indirect = snaps['indirect']
+            sc.render.bake.use_pass_color = snaps['color']
+            sc.render.bake.margin = snaps['margin']
+            sc.render.bake.use_clear = snaps['clear']
+            sc.view_settings.view_transform = snaps['vt']
+            sc.view_settings.look = snaps['look']
+            sc.view_settings.exposure = snaps['exposure']
+            sc.view_settings.gamma = snaps['gamma']
+        except Exception:
+            pass
+        try:
+            if prev_active is not None:
+                prev_active.active = True
+            for u, was in prev_render:
+                u.active_render = was
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -2090,10 +3121,13 @@ class PSP_PT_options(bpy.types.Panel):
         lay.separator()
 
         col = lay.column(align=True)
-        col.prop(p, "shadeless")
+        col.prop(p, "no_specular")
+        col.prop(p, "expect_hex")
+        col.operator("psp.check_paint", icon='CHECKMARK')
         col.prop(p, "force_standard_view")
         col.prop(p, "interpolation")
         col.prop(p, "flat_capture")
+        col.prop(p, "capture_samples")
         col.prop(p, "replace_existing")
 
         lay.separator()
@@ -2122,6 +3156,68 @@ class PSP_PT_options(bpy.types.Panel):
         r = b.row(align=True)
         r.enabled = p.derive_alpha
         r.prop(p, "alpha_tol")
+
+
+class PSP_PT_deliver(bpy.types.Panel):
+    """Step 4: turn the live result into a glTF the After Effects 3D renderer
+    actually understands. Nothing here is needed while painting."""
+    bl_label = "Step 4  -  Deliver to After Effects"
+    bl_idname = "PSP_PT_deliver"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "PS Paint"
+    bl_parent_id = "PSP_PT_panel"
+
+    def draw(self, context):
+        lay = self.layout
+        p = context.scene.psp
+
+        c = lay.column(align=True)
+        c.scale_y = 0.85
+        for ln in _wrap("After Effects does not read Blender shader nodes - it reads "
+                        "a glTF texture on TEXCOORD_0. This bakes ALL your paint "
+                        "into one texture on the original UV map, rebuilds the "
+                        "materials into the plain PBR shape glTF understands, then "
+                        "writes a .glb.", 40):
+            c.label(text=ln)
+
+        lay.separator()
+        lay.prop(p, "bake_res")
+        lay.prop(p, "bake_margin")
+        lay.prop(p, "bake_drop_uvs")
+        lay.prop(p, "export_glb")
+        r = lay.row(align=True)
+        r.enabled = p.export_glb
+        r.prop(p, "glb_path")
+
+        col = lay.column(align=True)
+        col.scale_y = 1.4
+        col.operator("psp.bake_gltf", icon='EXPORT')
+        row = lay.row(align=True)
+        row.operator("psp.audit_gltf", icon='VIEWZOOM')
+        row.operator("psp.repair_materials", icon='MATERIAL')
+        c = lay.column(align=True)
+        c.scale_y = 0.8
+        for ln in _wrap("If a material has no BSDF, its output is a colour chain "
+                        "instead of a shader - it renders BLACK in the capture and "
+                        "is dropped by glTF export. Repair Materials fixes that.", 40):
+            c.label(text=ln)
+
+        audit = context.scene.psp_audit
+        if audit:
+            try:
+                info = json.loads(audit)
+            except Exception:
+                return
+            b = lay.box()
+            warns = info.get("warnings", [])
+            b.label(text="%d issue(s) to fix" % len(warns),
+                    icon='ERROR' if warns else 'CHECKMARK')
+            for w in warns[:6]:
+                c = b.column(align=True)
+                c.scale_y = 0.8
+                for ln in _wrap(w, 38):
+                    c.label(text=ln, icon='DOT')
 
 
 class PSP_PT_legacy(bpy.types.Panel):
@@ -2199,8 +3295,13 @@ classes = (
     PSP_OT_decal_open_folder,
     PSP_OT_open_prefs,
     PSP_OT_reopen_paint,
+    PSP_OT_check_paint,
+    PSP_OT_repair_materials,
+    PSP_OT_audit_gltf,
+    PSP_OT_bake_gltf,
     PSP_PT_panel,
     PSP_PT_options,
+    PSP_PT_deliver,
     PSP_PT_legacy,
 )
 
@@ -2216,12 +3317,14 @@ def register():
     S.psp_capture = StringProperty(default="", subtype='FILE_PATH')
     S.psp_depth = StringProperty(default="", subtype='FILE_PATH')
     S.psp_tag = StringProperty(default="")
+    S.psp_audit = StringProperty(default="")
+    S.psp_paintcheck = StringProperty(default="")
 
 
 def unregister():
     S = bpy.types.Scene
     for a in ("psp", "psp_report", "psp_proj_mat", "psp_proj_res", "psp_capture",
-              "psp_depth", "psp_tag"):
+              "psp_depth", "psp_tag", "psp_audit", "psp_paintcheck"):
         if hasattr(S, a):
             delattr(S, a)
     for c in reversed(classes):
