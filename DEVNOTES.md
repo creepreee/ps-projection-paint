@@ -220,7 +220,7 @@ alpha 1) painted at bpy rows 307-736 / cols 771-1593.
 - Tagged files this test: `paint_PSP_DECAL_capture.png_3.png` (magenta block),
   older `..._2.png` (gray 188); probes `_iso_b_Brgb`, `_iso_c_rgbmag`,
   `_decal_lit_final`, `_lit_a/_lit_b` (EXR), `_mixv/_facv` (EXR), `_direct_line`
-  (EXR) in `C:\Users\ubaid_i2c\Documents\psp_decals\`.
+  (EXR) in `%USERPROFILE%\Documents\psp_decals\`.
 
 ## Magenta lit-path anomaly - RESOLVED (tag :2, 2026-09-26 late session)
 

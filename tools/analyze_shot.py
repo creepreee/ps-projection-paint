@@ -18,7 +18,7 @@ except ImportError:
     print(json.dumps({"error": "pillow_missing"}))
     sys.exit(1)
 
-path = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\ubaid_i2c\Documents\psp_shot.png"
+path = sys.argv[1] if len(sys.argv) > 1 else "psp_shot.png"
 img = Image.open(path).convert("RGBA")
 a = np.asarray(img).astype(np.float32)
 H, W, _ = a.shape
